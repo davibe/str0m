@@ -695,15 +695,12 @@ transmission smoothing and padding generation respectively.
 
 ### Deviations
 
-1. **Exponential Probing After All Probe Types:**
+1. **Exponential probing after allocation probes:**
    - **WebRTC**: Further probing depends on the probe's `probe_further` flag.
      Startup, periodic ALR and network-state probes allow it; allocation
      probes allow it when capped by the current estimate. Large-drop
      recovery probes do not allow further probing
-   - **str0m**: Any probe type can lead to exponential probing when its
-     result exceeds 70% of the target rate
-   - **Impact**: Capacity discovery can continue after large-drop recovery
-     and stagnation probes as well as startup and ALR probes
+   - **str0m**: Allocation probes can trigger exponential follow-up below the cap.
 
 2. **Stagnant Estimate Probing:**
    - **WebRTC**: None (relies on large-drop recovery with ALR requirement, or
