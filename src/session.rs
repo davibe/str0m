@@ -47,8 +47,11 @@ use crate::{RtcConfig, RtcError};
 /// Keep this high enough to avoid additional problems in very bad network conditions.
 const NACK_MIN_INTERVAL: Duration = Duration::from_millis(33);
 
-/// Delay between reports of TWCC. This is deliberately very low.
-const TWCC_INTERVAL: Duration = Duration::from_millis(50);
+/// Default periodic transport feedback interval used by libwebrtc.
+const DEFAULT_TWCC_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Average TWCC report size including IPv4, UDP and SRTCP overhead.
+const TWCC_REPORT_BYTES: u32 = 20 + 8 + 10 + 30;
 
 /// Maximum number of pending RRTR entries before oldest are dropped.
 const MAX_PENDING_RRTRS: usize = 300;
@@ -96,6 +99,7 @@ pub(crate) struct Session {
     srtp_tx: Option<SrtpContext>,
     last_nack: Instant,
     last_twcc: Instant,
+    twcc_interval: Duration,
     twcc: u64,
     twcc_rx_register: TwccRecvRegister,
     twcc_tx_register: TwccSendRegister,
@@ -174,7 +178,7 @@ pub(crate) struct Application {
 }
 
 impl Session {
-    pub fn new(config: &RtcConfig) -> Self {
+    pub fn new(config: &RtcConfig, start: Instant) -> Self {
         let mut id = SessionId::new();
         // Max 2^62 - 1: https://bugzilla.mozilla.org/show_bug.cgi?id=861895
         const MAX_ID: u64 = 2_u64.pow(62) - 1;
@@ -213,7 +217,8 @@ impl Session {
             srtp_rx: None,
             srtp_tx: None,
             last_nack: already_happened(),
-            last_twcc: already_happened(),
+            last_twcc: start,
+            twcc_interval: DEFAULT_TWCC_INTERVAL,
             twcc: 0,
             twcc_rx_register: TwccRecvRegister::new(100),
             twcc_tx_register: TwccSendRegister::new(1000),
@@ -1394,7 +1399,7 @@ impl Session {
         // Early RTX padding can create transport receipts before any receive stream exists.
         // Scheduling by pending receipts ensures that padding still receives timely feedback.
         if self.enable_twcc_feedback && self.twcc_rx_register.has_unreported() {
-            Some(self.last_twcc + TWCC_INTERVAL)
+            Some(self.last_twcc + self.twcc_interval)
         } else {
             None
         }
@@ -1466,6 +1471,9 @@ impl Session {
             // No estimate yet, no padding
             return;
         };
+
+        self.twcc_interval = Self::twcc_interval_for(current_estimate);
+
         let is_overuse = bwe.is_overusing();
         let minimum = bwe.minimum_bitrate();
 
@@ -1478,6 +1486,15 @@ impl Session {
 
         self.pacer.set_padding_rate(result.padding_rate);
         self.pacer.set_pacing_rate(result.pacing_rate);
+    }
+
+    fn twcc_interval_for(estimate: Bitrate) -> Duration {
+        // Budget 5% of the local send estimate for transport feedback.
+        Duration::from_micros(
+            (f64::from(TWCC_REPORT_BYTES) * 8.0 * 1_000_000.0 / (0.05 * estimate.as_f64()))
+                .clamp(50_000.0, 250_000.0)
+                .round() as u64,
+        )
     }
 
     fn has_active_outgoing_media(&self) -> bool {
@@ -1642,8 +1659,38 @@ mod tests {
     use crate::poll::Readiness;
     use crate::rtp_::RtcpPacket;
 
+    #[test]
+    fn twcc_deadline_uses_actual_poll_time_and_does_not_wake_idle_receiver() {
+        let start = Instant::now();
+        let mut session = Session::new(&RtcConfig::default(), start);
+        session.enable_twcc_feedback();
+        assert_eq!(session.twcc_at(), None);
+        session
+            .twcc_rx_register
+            .update_seq(1.into(), start + Duration::from_millis(41));
+        assert_eq!(session.twcc_at(), Some(start + DEFAULT_TWCC_INTERVAL));
+        session
+            .create_twcc_feedback(42.into(), start + Duration::from_millis(102))
+            .unwrap();
+        assert_eq!(session.twcc_at(), None);
+        session
+            .twcc_rx_register
+            .update_seq(2.into(), start + Duration::from_millis(365));
+        assert_eq!(session.twcc_at(), Some(start + Duration::from_millis(202)));
+    }
+
+    #[test]
+    fn twcc_interval_uses_local_send_budget_within_bounds() {
+        for (kbps, micros) in [(0, 250_000), (32, 250_000), (100, 108_800), (300, 50_000)] {
+            assert_eq!(
+                Session::twcc_interval_for(Bitrate::kbps(kbps)),
+                Duration::from_micros(micros)
+            );
+        }
+    }
+
     fn keyed_session() -> Session {
-        let mut session = Session::new(&RtcConfig::default());
+        let mut session = Session::new(&RtcConfig::default(), Instant::now());
         let crypto = crate::crypto::test_default_provider();
         let profile = SrtpProfile::AEAD_AES_128_GCM;
         let mat = KeyingMaterial::new(&vec![0; profile.keying_material_len()]);
@@ -1686,7 +1733,7 @@ mod tests {
 
     #[test]
     fn readiness_valid_rtp_header_keeps_wake_even_without_keys() {
-        let mut session = Session::new(&RtcConfig::default());
+        let mut session = Session::new(&RtcConfig::default(), Instant::now());
         let mut readiness = Readiness::idle();
         // SSRC 0 creates a probe receive stream before the missing-key check.
         let packet = [0x80, 96, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -1698,7 +1745,10 @@ mod tests {
 
     #[test]
     fn readiness_rejected_rtcp_does_not_wake() {
-        for mut session in [Session::new(&RtcConfig::default()), keyed_session()] {
+        for mut session in [
+            Session::new(&RtcConfig::default(), Instant::now()),
+            keyed_session(),
+        ] {
             let before = session.poll_timeout();
             let mut readiness = Readiness::idle();
             session.handle_rtcp_receive(Instant::now(), &[0; 32], &mut readiness.wake());
@@ -1776,11 +1826,11 @@ mod tests {
     #[test]
     fn session_mtu_matches_config() {
         let cfg = RtcConfig::default();
-        let s = Session::new(&cfg);
+        let s = Session::new(&cfg, Instant::now());
         assert_eq!(s.mtu(), DATAGRAM_MTU_TARGET);
 
         let cfg = RtcConfig::default().set_mtu(900..=1280);
-        let s = Session::new(&cfg);
+        let s = Session::new(&cfg, Instant::now());
         assert_eq!(s.mtu(), 900);
     }
 
