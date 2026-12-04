@@ -619,7 +619,8 @@ deadlines during the transport handshake.
 
 SSRC 0 has its own extended RTP sequence counter for SRTP and shares the
 session's TWCC sequence space. Its packets pass through the usual SRTP
-protection and probe cluster correlation. Requested bursts are split into
+protection and probe cluster correlation. Each cluster starts with padding when available
+(255 bytes for video, 50 for audio). Subsequent requests are split into
 padding packets of at most 240 bytes; actual padding bytes are charged to the
 pacer and recorded for TWCC, matching the existing padding accounting.
 They are excluded from application media byte counts. On reception, SSRC 0 is

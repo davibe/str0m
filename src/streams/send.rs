@@ -585,6 +585,7 @@ impl StreamTx {
         twcc: Option<&mut u64>,
         params: &[PayloadParams],
         buf: &mut Vec<u8>,
+        opening_padding: Option<u8>,
     ) -> Option<PacketReceipt> {
         let mid = self.midrid.mid();
         let rid = self.midrid.rid();
@@ -596,14 +597,17 @@ impl StreamTx {
         let remote_acked_ssrc = self.remote_acked_ssrc;
         let remote_acked_rtx_ssrc = self.remote_acked_rtx_ssrc;
 
-        let (next, is_padding) = if let Some(next) = self.poll_packet_resend(now) {
-            (next, false)
-        } else if let Some(next) = self.poll_packet_regular(now) {
-            (next, false)
-        } else {
-            let next = self.poll_packet_padding(now)?;
-            (next, true)
-        };
+        let (next, is_padding) =
+            if let Some(len) = opening_padding.filter(|_| self.padding_enabled()) {
+                (self.poll_packet_padding(Some(len))?, true)
+            } else if let Some(next) = self.poll_packet_resend(now) {
+                (next, false)
+            } else if let Some(next) = self.poll_packet_regular(now) {
+                (next, false)
+            } else {
+                let next = self.poll_packet_padding(None)?;
+                (next, true)
+            };
 
         let pop_send_queue = next.kind == NextPacketKind::Regular;
 
@@ -770,18 +774,23 @@ impl StreamTx {
                 body_len + original_seq_len
             }
             NextPacketKind::Blank(len) => {
-                let len = RtpHeader::create_padding_packet(
-                    &mut buf[..],
-                    header_len,
-                    len,
-                    SRTP_BLOCK_SIZE,
-                );
+                if opening_padding == Some(len) {
+                    RtpHeader::do_pad(buf, header_len, usize::from(len));
+                    usize::from(len)
+                } else {
+                    let len = RtpHeader::create_padding_packet(
+                        &mut buf[..],
+                        header_len,
+                        len,
+                        SRTP_BLOCK_SIZE,
+                    );
 
-                if len == 0 {
-                    return None;
+                    if len == 0 {
+                        return None;
+                    }
+
+                    len
                 }
-
-                len
             }
         };
 
@@ -956,19 +965,20 @@ impl StreamTx {
         })
     }
 
-    fn poll_packet_padding(&mut self, _now: Instant) -> Option<NextPacket> {
+    fn poll_packet_padding(&mut self, opening_padding: Option<u8>) -> Option<NextPacket> {
         if !self.padding_enabled() {
             self.padding = 0;
             return None;
         }
 
-        if self.padding == 0 {
+        if self.padding == 0 && opening_padding.is_none() {
             return None;
         }
 
         #[allow(clippy::unnecessary_operation)]
         'outer: {
-            if !self.ssrc.is_probe() && self.padding >= MIN_SPURIOUS_PADDING_SIZE {
+            let allow_resend = opening_padding.is_none() && !self.ssrc.is_probe();
+            if allow_resend && self.padding >= MIN_SPURIOUS_PADDING_SIZE {
                 // Find a historic packet that is smaller than this max size. The max size
                 // is a headroom since we can accept slightly larger padding than asked for.
                 let max_size = self
@@ -1006,20 +1016,20 @@ impl StreamTx {
         // Unwrap here is correct because self.padding_enabled() above checks the we got the PT set.
         pkt.header.payload_type = self.pt_for_padding.unwrap();
 
-        let len = self
-            .padding
-            .clamp(SRTP_BLOCK_SIZE, MAX_BLANK_PADDING_PAYLOAD_SIZE);
-        assert!(len <= 255); // should fit in a byte
-
-        let charged_len = if self.ssrc.is_probe() {
-            len.div_ceil(SRTP_BLOCK_SIZE) * SRTP_BLOCK_SIZE
-        } else {
-            len
-        };
-        self.padding = self.padding.saturating_sub(charged_len);
-
+        let len = opening_padding.unwrap_or_else(|| {
+            let len = self
+                .padding
+                .clamp(SRTP_BLOCK_SIZE, MAX_BLANK_PADDING_PAYLOAD_SIZE);
+            let charged_len = if self.ssrc.is_probe() {
+                len.div_ceil(SRTP_BLOCK_SIZE) * SRTP_BLOCK_SIZE
+            } else {
+                len
+            };
+            self.padding = self.padding.saturating_sub(charged_len);
+            len as u8
+        });
         Some(NextPacket {
-            kind: NextPacketKind::Blank(len as u8),
+            kind: NextPacketKind::Blank(len),
             seq_no,
             pkt,
         })
@@ -1476,6 +1486,33 @@ mod test {
     }
 
     #[test]
+    fn probe_opener_emits_exact_padding_without_a_pending_request() {
+        let now = Instant::now();
+        let codecs = CodecConfig::new_with_defaults();
+        let exts = ExtensionMap::standard();
+        for size in [50, 255] {
+            let mut stream = StreamTx::new_probe(1200);
+            stream.set_probe_media("probe".into(), 111.into());
+            let mut twcc = 0;
+            let mut buf = vec![];
+            stream
+                .poll_packet(
+                    now,
+                    &exts,
+                    Some(&mut twcc),
+                    codecs.params(),
+                    &mut buf,
+                    Some(size),
+                )
+                .unwrap();
+            let header = RtpHeader::parse(&buf, &exts).unwrap();
+            assert!(header.has_padding);
+            assert_eq!(buf.len() - header.header_len, usize::from(size));
+            assert_eq!(buf.last(), Some(&size));
+        }
+    }
+
+    #[test]
     fn probe_absolute_send_time_follows_negotiated_extensions() {
         let now = Instant::now();
         let codecs = CodecConfig::new_with_defaults();
@@ -1492,7 +1529,7 @@ mod test {
             let mut twcc = 42;
             let mut buf = vec![];
             let receipt = stream
-                .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf)
+                .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf, None)
                 .unwrap();
             assert_eq!(
                 receipt.header.ext_vals.abs_send_time,
@@ -1553,7 +1590,7 @@ mod test {
                 stream.write_rtp(write);
                 stream.send_queue.handle_timeout(start);
                 stream
-                    .poll_packet(start, &exts, None, codecs.params(), &mut buf)
+                    .poll_packet(start, &exts, None, codecs.params(), &mut buf, None)
                     .expect("a queued packet to send");
             }
             let nack = |stream: &mut StreamTx, at: Instant| {
@@ -1614,12 +1651,12 @@ mod test {
         stream.write_rtp(RtpWrite::new(pt, 1.into(), 0, now, vec![0; 1150]).nackable(true));
         stream.send_queue.handle_timeout(now);
         stream
-            .poll_packet(now, &exts, None, codecs.params(), &mut buf)
+            .poll_packet(now, &exts, None, codecs.params(), &mut buf, None)
             .unwrap();
         stream.generate_padding(1250);
         for _ in 0..2 {
             let sent = stream
-                .poll_packet(now, &exts, None, codecs.params(), &mut buf)
+                .poll_packet(now, &exts, None, codecs.params(), &mut buf, None)
                 .unwrap();
             assert_eq!(sent.payload_size, 1152);
         }
@@ -1642,7 +1679,7 @@ mod test {
             stream.send_queue.handle_timeout(now);
             if i >= 5 {
                 stream
-                    .poll_packet(now, &exts, None, codecs.params(), &mut buf)
+                    .poll_packet(now, &exts, None, codecs.params(), &mut buf, None)
                     .expect("a queued packet to send");
             }
         }
@@ -1664,14 +1701,14 @@ mod test {
         let exts = ExtensionMap::standard();
         sender.generate_padding(241);
         let first = sender
-            .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf)
+            .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf, None)
             .unwrap();
         assert_eq!(first.payload_size, 240);
         assert!(first.header.has_padding);
         assert_eq!(first.header.ext_vals.abs_send_time, Some(now));
         assert_eq!(*first.seq_no, 65_535);
         let second = sender
-            .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf)
+            .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf, None)
             .unwrap();
         assert_eq!(*second.seq_no, 65_536);
         assert_eq!(second.header.sequence_number, 0);
@@ -1704,7 +1741,7 @@ mod test {
         let stream = streams.stream_tx_by_midrid(queue).unwrap();
         stream.generate_padding(480);
         let first = stream
-            .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf)
+            .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf, None)
             .unwrap();
         assert_eq!(first.header.ext_vals.mid, Some("aud".into()));
 
@@ -1718,12 +1755,12 @@ mod test {
         let stream = streams.stream_tx_by_midrid(queue).unwrap();
         assert!(
             stream
-                .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf)
+                .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf, None)
                 .is_none()
         );
         stream.generate_padding(240);
         let second = stream
-            .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf)
+            .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf, None)
             .unwrap();
         assert_eq!(*second.seq_no, *first.seq_no + 1);
         assert_eq!(second.header.ext_vals.transport_cc, Some(1));
@@ -1838,12 +1875,12 @@ mod test {
                 .write_rtp(RtpWrite::new(pt, 3.into(), 0, start, vec![1_u8; 1000]).nackable(true));
             stream.send_queue.handle_timeout(start);
             stream
-                .poll_packet(start, &exts, None, codecs.params(), &mut buf)
+                .poll_packet(start, &exts, None, codecs.params(), &mut buf, None)
                 .unwrap();
             let resent_at = start + Duration::from_millis(10);
             stream.handle_nack([NackEntry { pid: 3, blp: 0 }].into_iter(), resent_at);
             let old_repair = stream
-                .poll_packet(resent_at, &exts, None, codecs.params(), &mut buf)
+                .poll_packet(resent_at, &exts, None, codecs.params(), &mut buf, None)
                 .unwrap();
             assert_eq!(old_repair.header.ssrc, 44.into());
             if change_ssrc {
@@ -1855,12 +1892,12 @@ mod test {
             stream.write_rtp(RtpWrite::new(pt, 3.into(), 0, now, vec![2_u8; 1000]).nackable(true));
             stream.send_queue.handle_timeout(now);
             let original = stream
-                .poll_packet(now, &exts, None, codecs.params(), &mut buf)
+                .poll_packet(now, &exts, None, codecs.params(), &mut buf, None)
                 .unwrap();
             let (ssrc, rtx) = if change_ssrc { (46, 48) } else { (42, 44) };
             assert_eq!(original.header.ssrc, ssrc.into());
             stream.handle_nack([NackEntry { pid: 3, blp: 0 }].into_iter(), now);
-            let repair = stream.poll_packet(now, &exts, None, codecs.params(), &mut buf);
+            let repair = stream.poll_packet(now, &exts, None, codecs.params(), &mut buf, None);
             results.push(repair.is_some_and(|packet| packet.header.ssrc == rtx.into()));
         }
         assert_eq!(

@@ -1342,7 +1342,12 @@ impl Session {
         let twcc_enabled = exts.id_of(Extension::TransportSequenceNumber).is_some();
         let twcc = twcc_enabled.then_some(&mut self.twcc);
 
-        let receipt = stream.poll_packet(now, exts, twcc, params, buf)?;
+        let opening_padding = (self.pacer.probe_start_queue(now) == Some(midrid)).then(|| {
+            // libwebrtc requests one byte; its RTP sender emits full video padding
+            // or the minimum audio padding for that request.
+            if media.kind().is_audio() { 50 } else { u8::MAX }
+        });
+        let receipt = stream.poll_packet(now, exts, twcc, params, buf, opening_padding)?;
 
         let PacketReceipt {
             header,

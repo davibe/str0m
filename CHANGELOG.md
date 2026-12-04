@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Open bandwidth probes with RTP padding to establish the measurement interval
   * Include RTP headers and padding in bandwidth and application usage estimates #1215
   * Refresh probe eligibility when reported congestion changes at a steady bitrate #1214
   * Wait for outgoing media by default and pace bandwidth probes in send bursts #1213

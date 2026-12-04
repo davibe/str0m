@@ -177,6 +177,10 @@ impl ProbeClusterState {
         self.earliest_start = deadline;
     }
 
+    pub(crate) fn needs_first_packet(&self, now: Instant) -> bool {
+        self.started_at.is_none() && now >= self.earliest_start
+    }
+
     /// Get the probe configuration.
     pub fn config(&self) -> &ProbeClusterConfig {
         &self.config

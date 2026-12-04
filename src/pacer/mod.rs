@@ -44,6 +44,13 @@ impl PacerImpl {
         matches!(self, Self::LeakyBucket(pacer) if pacer.refresh_after_send(is_padding))
     }
 
+    pub fn probe_start_queue(&self, now: Instant) -> Option<MidRid> {
+        match self {
+            Self::LeakyBucket(pacer) => pacer.probe_start_queue(now),
+            Self::Null(_) => None,
+        }
+    }
+
     pub fn active_cluster(&self) -> Option<TwccClusterId> {
         match self {
             PacerImpl::Null(_) => None,

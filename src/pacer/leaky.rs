@@ -127,6 +127,12 @@ impl Pacer for LeakyBucketPacer {
             self.tick_budget(now);
         }
 
+        if let Some(midrid) = self.probe_start_queue(now) {
+            self.send_budget_time = Some(now);
+            self.next_poll_queue = Some(midrid);
+            return None;
+        }
+
         if let Some(request) = self.maybe_create_padding_request(now) {
             self.send_budget_time = Some(now);
             self.next_poll_queue = Some(request.midrid);
@@ -455,8 +461,22 @@ impl LeakyBucketPacer {
         log_pacer_padding_debt!(self.padding_debt.as_bytes_usize());
     }
 
-    /// Optimistically attempt to create a padding request.
-    ///
+    /// Select a padding source for the opening packet of a due probe.
+    pub(crate) fn probe_start_queue(&self, now: Instant) -> Option<MidRid> {
+        let probe = self.probe_queue.front()?;
+        if !probe.needs_first_packet(now) {
+            return None;
+        }
+        self.padding_queue().map(|queue| queue.midrid)
+    }
+
+    fn padding_queue(&self) -> Option<&QueueState> {
+        self.queue_states
+            .iter()
+            .filter(|q| q.use_for_padding)
+            .max_by_key(|q| q.snapshot.last_emitted)
+    }
+
     /// Returns `Some(PaddingRequest)` if padding is enabled and the current queue state
     /// allows padding, otherwise returns `None`.
     fn maybe_create_padding_request(&mut self, now: Instant) -> Option<PaddingRequest> {
@@ -470,11 +490,7 @@ impl LeakyBucketPacer {
         }
 
         // We must have a queue that supports padding.
-        let maybe_queue = self
-            .queue_states
-            .iter()
-            .filter(|q| q.use_for_padding)
-            .max_by_key(|q| q.snapshot.last_emitted);
+        let maybe_queue = self.padding_queue().copied();
 
         if maybe_queue.is_none() {
             // No padding queue, no probes.
@@ -644,10 +660,12 @@ mod test {
             Bitrate::kbps(300),
             ProbeKind::Initial,
         ));
-        let request = pacer.handle_timeout(now, std::iter::once(queue)).unwrap();
+        assert!(pacer.handle_timeout(now, std::iter::once(queue)).is_none());
+        assert_eq!(pacer.probe_start_queue(now), Some(queue.midrid));
         let (midrid, cluster) = pacer.poll_queue().unwrap();
         assert_eq!(cluster, Some(0.into()));
-        pacer.register_send(now, request.padding.into(), midrid);
+        pacer.register_send(now, 283usize.into(), midrid);
+        assert_eq!(pacer.probe_start_queue(now), None);
         assert!(pacer.handle_timeout(now, std::iter::once(queue)).is_none());
         let deadline = pacer.poll_timeout().0.unwrap();
         assert!(deadline > now && deadline <= now + Duration::from_millis(10));
